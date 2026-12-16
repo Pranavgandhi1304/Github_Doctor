@@ -1,0 +1,132 @@
+rules:
+  - id: python.sql-injection-format
+    patterns:
+      - pattern-either:
+          - pattern: $CURSOR.execute(f"...", ...)
+          - pattern: $CURSOR.execute("..." + $VAR, ...)
+          - pattern: $CURSOR.execute("..." % $VAR, ...)
+          - pattern: $CURSOR.execute("...".format(...), ...)
+    message: "Potential SQL injection: dynamic string formatting passed to SQL execute(). Use parameterized queries instead."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      category: sql_injection
+      cwe: "CWE-89"
+      security: true
+      mapped_severity: critical
+
+  - id: python.command-injection-subprocess
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.run(..., shell=True, ...)
+          - pattern: subprocess.Popen(..., shell=True, ...)
+          - pattern: subprocess.call(..., shell=True, ...)
+          - pattern: os.system(...)
+    message: "Command injection risk: shell execution with potentially untrusted input. Use argument lists with shell=False."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      category: command_injection
+      cwe: "CWE-78"
+      security: true
+      mapped_severity: critical
+
+  - id: python.code-eval-exec
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: exec($X)
+    message: "Arbitrary code execution risk via eval() or exec()."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      category: code_injection
+      cwe: "CWE-95"
+      security: true
+      mapped_severity: high
+
+  - id: python.insecure-deserialization-pickle
+    patterns:
+      - pattern-either:
+          - pattern: pickle.loads(...)
+          - pattern: pickle.load(...)
+          - pattern: yaml.load($X)
+    message: "Unsafe deserialization: pickle or yaml.load without SafeLoader can execute arbitrary code."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      category: insecure_deserialization
+      cwe: "CWE-502"
+      security: true
+      mapped_severity: high
+
+  - id: python.path-traversal-open
+    patterns:
+      - pattern-either:
+          - pattern: open(os.path.join($BASE, $USER_INPUT), ...)
+          - pattern: open(f"{$BASE}/{$USER_INPUT}", ...)
+    message: "Possible path traversal when opening a file constructed from user input without canonical path validation."
+    languages: [python]
+    severity: WARNING
+    metadata:
+      category: path_traversal
+      cwe: "CWE-22"
+      security: true
+      mapped_severity: high
+
+  - id: python.weak-hash-md5-sha1
+    patterns:
+      - pattern-either:
+          - pattern: hashlib.md5(...)
+          - pattern: hashlib.sha1(...)
+    message: "Weak cryptographic hash (MD5/SHA1). Avoid for passwords or integrity-critical tokens; use Argon2, bcrypt, or SHA-256."
+    languages: [python]
+    severity: WARNING
+    metadata:
+      category: weak_crypto
+      cwe: "CWE-328"
+      security: true
+      mapped_severity: medium
+
+  - id: python.hardcoded-secret-assignment
+    patterns:
+      - pattern-either:
+          - pattern: SECRET_KEY = "..."
+          - pattern: JWT_SECRET = "..."
+          - pattern: API_KEY = "..."
+          - pattern: DB_PASSWORD = "..."
+    message: "Hardcoded secret or credential found in Python source."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      category: hardcoded_secret
+      cwe: "CWE-798"
+      security: true
+      mapped_severity: critical
+
+  - id: python.ssrf-requests-no-validation
+    patterns:
+      - pattern-either:
+          - pattern: requests.get($URL, ...)
+          - pattern: requests.post($URL, ...)
+    message: "Outbound HTTP request using dynamic URL; validate host and disable redirects if URL comes from user input (SSRF risk)."
+    languages: [python]
+    severity: WARNING
+    metadata:
+      category: ssrf
+      cwe: "CWE-918"
+      security: true
+      mapped_severity: medium
+
+  - id: python.mutable-default-arg
+    pattern: |
+      def $FUNC(..., $ARG=[], ...):
+          ...
+    message: "Mutable default list argument is shared across calls. Use None and initialize inside the function."
+    languages: [python]
+    severity: INFO
+    metadata:
+      category: logic_bug
+      cwe: "CWE-665"
+      security: false
+      mapped_severity: low

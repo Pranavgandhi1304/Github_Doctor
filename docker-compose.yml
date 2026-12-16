@@ -1,0 +1,243 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-codedoctor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-codedoctor}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-codedoctor} -d ${POSTGRES_DB:-codedoctor}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  egress-proxy:
+    build:
+      context: ./egress-proxy
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks:
+      - scanner_proxy_net
+      - egress_net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 3128 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  auth-service:
+    build:
+      context: ./auth-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?GITHUB_CLIENT_ID must be set in .env}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?GITHUB_CLIENT_SECRET must be set in .env}
+      GITHUB_OAUTH_REDIRECT_URI: ${GITHUB_OAUTH_REDIRECT_URI:-http://localhost:3000/auth/callback}
+      GITHUB_OAUTH_SCOPES: ${GITHUB_OAUTH_SCOPES:-read:user}
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set in .env}
+      CSRF_SECRET: ${CSRF_SECRET:?CSRF_SECRET must be set in .env}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?TOKEN_ENCRYPTION_KEY must be set in .env}
+      SERVICE_PRIVATE_KEY: ${AUTH_SERVICE_PRIVATE_KEY:?AUTH_SERVICE_PRIVATE_KEY must be set}
+      GATEWAY_PUBLIC_KEY: ${GATEWAY_PUBLIC_KEY:?GATEWAY_PUBLIC_KEY must be set}
+      SCANNER_WORKER_PUBLIC_KEY: ${SCANNER_WORKER_PUBLIC_KEY:?SCANNER_WORKER_PUBLIC_KEY must be set}
+      REPORT_SERVICE_PUBLIC_KEY: ${REPORT_SERVICE_PUBLIC_KEY:?REPORT_SERVICE_PUBLIC_KEY must be set}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal_net
+
+  report-service:
+    build:
+      context: ./report-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SERVICE_PRIVATE_KEY: ${REPORT_SERVICE_PRIVATE_KEY:?REPORT_SERVICE_PRIVATE_KEY must be set}
+      GATEWAY_PUBLIC_KEY: ${GATEWAY_PUBLIC_KEY:?GATEWAY_PUBLIC_KEY must be set}
+      SCANNER_WORKER_PUBLIC_KEY: ${SCANNER_WORKER_PUBLIC_KEY:?SCANNER_WORKER_PUBLIC_KEY must be set}
+      AI_SERVICE_PUBLIC_KEY: ${AI_SERVICE_PUBLIC_KEY:?AI_SERVICE_PUBLIC_KEY must be set}
+      SCANNER_SERVICE_URL: http://scanner-worker:8004
+      AI_SERVICE_URL: http://ai-service:8005
+      AUTH_SERVICE_URL: http://auth-service:8003
+      RULES_VERSION: ${RULES_VERSION:-v1}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal_net
+
+  ai-service:
+    build:
+      context: ./ai-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SERVICE_PRIVATE_KEY: ${AI_SERVICE_PRIVATE_KEY:?AI_SERVICE_PRIVATE_KEY must be set}
+      SCANNER_WORKER_PUBLIC_KEY: ${SCANNER_WORKER_PUBLIC_KEY:?SCANNER_WORKER_PUBLIC_KEY must be set}
+      GATEWAY_PUBLIC_KEY: ${GATEWAY_PUBLIC_KEY:?GATEWAY_PUBLIC_KEY must be set}
+      REPORT_SERVICE_PUBLIC_KEY: ${REPORT_SERVICE_PUBLIC_KEY:?REPORT_SERVICE_PUBLIC_KEY must be set}
+      REPORT_SERVICE_URL: http://report-service:8006
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      MAX_LLM_CALLS_PER_SCAN: ${MAX_LLM_CALLS_PER_SCAN:-25}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - internal_net
+      - egress_net
+
+  rules-updater:
+    build:
+      context: ./scanner-worker
+      dockerfile: Dockerfile
+    command: ["python", "update_rules.py", "--loop"]
+    environment:
+      RULES_DIR: /app/rules_cache
+      UPDATE_INTERVAL_SECONDS: "86400"
+    volumes:
+      - rules_cache:/app/rules_cache
+    networks:
+      - egress_net
+    restart: unless-stopped
+
+  scanner-worker:
+    build:
+      context: ./scanner-worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1536M
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SERVICE_PRIVATE_KEY: ${SCANNER_WORKER_PRIVATE_KEY:?SCANNER_WORKER_PRIVATE_KEY must be set}
+      GATEWAY_PUBLIC_KEY: ${GATEWAY_PUBLIC_KEY:?GATEWAY_PUBLIC_KEY must be set}
+      REPORT_SERVICE_PUBLIC_KEY: ${REPORT_SERVICE_PUBLIC_KEY:?REPORT_SERVICE_PUBLIC_KEY must be set}
+      AUTH_SERVICE_URL: http://auth-service:8003
+      REPORT_SERVICE_URL: http://report-service:8006
+      AI_SERVICE_URL: http://ai-service:8005
+      RULES_DIR: /app/rules_cache
+      MAX_REPO_SIZE_MB: ${MAX_REPO_SIZE_MB:-50}
+      MAX_FILE_COUNT: ${MAX_FILE_COUNT:-2000}
+      SCAN_TIMEOUT_SECONDS: ${SCAN_TIMEOUT_SECONDS:-120}
+      RULES_VERSION: ${RULES_VERSION:-v1}
+      HTTPS_PROXY: http://egress-proxy:3128
+      HTTP_PROXY: http://egress-proxy:3128
+      NO_PROXY: auth-service,report-service,ai-service,redis,localhost,127.0.0.1
+    volumes:
+      - rules_cache:/app/rules_cache:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
+    networks:
+      - internal_net
+      - scanner_proxy_net
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SERVICE_PRIVATE_KEY: ${GATEWAY_PRIVATE_KEY:?GATEWAY_PRIVATE_KEY must be set}
+      AUTH_SERVICE_URL: http://auth-service:8003
+      SCANNER_SERVICE_URL: http://scanner-worker:8004
+      AI_SERVICE_URL: http://ai-service:8005
+      REPORT_SERVICE_URL: http://report-service:8006
+      SCAN_QUOTA_MAX: ${SCAN_QUOTA_MAX:-5}
+      SCAN_QUOTA_WINDOW_SECONDS: ${SCAN_QUOTA_WINDOW_SECONDS:-18000}
+      RECHECK_QUOTA_MAX: ${RECHECK_QUOTA_MAX:-20}
+      RECHECK_QUOTA_WINDOW_SECONDS: ${RECHECK_QUOTA_WINDOW_SECONDS:-18000}
+    depends_on:
+      - auth-service
+      - report-service
+      - scanner-worker
+      - ai-service
+    networks:
+      - public_net
+      - internal_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      INTERNAL_GATEWAY_URL: http://gateway:8000
+    depends_on:
+      - gateway
+    networks:
+      - public_net
+
+networks:
+  public_net:
+    driver: bridge
+  internal_net:
+    driver: bridge
+    internal: true
+  scanner_proxy_net:
+    driver: bridge
+    internal: true
+  egress_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  rules_cache:

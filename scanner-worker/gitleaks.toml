@@ -1,0 +1,11 @@
+title = "Code Doctor Gitleaks Rules"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-hardcoded-app-secret"
+description = "Hardcoded application secret or API key"
+regex = '''(?i)(secret_key|jwt_secret|api_key|db_password|stripe_secret)\s*[:=]\s*["']([A-Za-z0-9_\-!@#$%^&*]{12,})["']'''
+secretGroup = 2
+tags = ["secret", "hardcoded"]

@@ -1,0 +1,3 @@
+# Bug 10a: Vulnerable pinned Python dependency for OSV-Scanner
+Flask==0.12.0
+PyYAML==5.3.1
