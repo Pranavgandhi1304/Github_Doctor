@@ -176,4 +176,63 @@ def test_access_control_and_security_finding_filtering(tmp_path):
                 assert r_guide.status_code == 200
                 assert len(r_guide.json()["steps"]) == 4
 
+                # Degraded scan (dependency scan unavailable) surfaces notice and is NOT cached
+                r_dep_create = await client.post(
+                    "/internal/scans",
+                    headers={"X-Service-Token": create_service_token("gateway", "report-service", gw_priv)},
+                    json={
+                        "scan_id": "scan-dep-down",
+                        "user_id": "user-a",
+                        "github_user_id": 101,
+                        "repo_full_name": "other/dep-repo",
+                        "repo_url": "https://github.com/other/dep-repo",
+                        "commit_sha": "sha222",
+                        "has_security_access": True,
+                    },
+                )
+                assert r_dep_create.status_code == 200
+
+                r_dep_save = await client.post(
+                    "/internal/scans/scan-dep-down/findings",
+                    headers={"X-Service-Token": create_service_token("scanner-worker", "report-service", wk_priv)},
+                    json={
+                        "commit_sha": "sha222",
+                        "rules_version": "v1",
+                        "findings": [],
+                        "dependency_scan_status": "unavailable",
+                        "dependency_scan_error": "OSV offline database is missing",
+                    },
+                )
+                assert r_dep_save.status_code == 200
+
+                await client.post(
+                    "/internal/scans/scan-dep-down/status",
+                    headers={"X-Service-Token": create_service_token("scanner-worker", "report-service", wk_priv)},
+                    json={"status": "done"},
+                )
+
+                r_dep_rep = await client.get(
+                    "/internal/scans/scan-dep-down",
+                    headers={"X-Service-Token": create_service_token("gateway", "report-service", gw_priv)},
+                    params={"user_id": "user-a"},
+                )
+                assert r_dep_rep.status_code == 200
+                assert "dependency scan unavailable" in (r_dep_rep.json()["dependency_scan_notice"] or "").lower()
+
+                r_dep_retry = await client.post(
+                    "/internal/scans",
+                    headers={"X-Service-Token": create_service_token("gateway", "report-service", gw_priv)},
+                    json={
+                        "scan_id": "scan-dep-retry",
+                        "user_id": "user-a",
+                        "github_user_id": 101,
+                        "repo_full_name": "other/dep-repo",
+                        "repo_url": "https://github.com/other/dep-repo",
+                        "commit_sha": "sha222",
+                        "has_security_access": True,
+                    },
+                )
+                assert r_dep_retry.status_code == 200
+                assert r_dep_retry.json()["cached"] is False
+
     asyncio.run(_run())
