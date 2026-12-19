@@ -12,6 +12,16 @@ const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").re
 
 let cachedCsrfToken: string | null = null;
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 export function setCsrfToken(token: string | null) {
   cachedCsrfToken = token;
 }
@@ -26,14 +36,24 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     headers.set("X-CSRF-Token", cachedCsrfToken);
   }
 
-  const resp = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-    credentials: "include",
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+      credentials: "include",
+    });
+  } catch {
+    throw new ApiError("Unable to reach Code Doctor server. Please try again shortly.", 0);
+  }
 
   if (!resp.ok) {
     let msg = `Request failed (${resp.status})`;
+    if (resp.status === 429) {
+      msg = "Rate limit reached. Please wait a moment and try again.";
+    } else if (resp.status === 502 || resp.status === 503) {
+      msg = "GitHub or an upstream service is temporarily unavailable. Please try again shortly.";
+    }
     try {
       const err = await resp.json();
       if (typeof err.detail === "string") {
@@ -44,7 +64,10 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     } catch {
       // ignore JSON parse failure
     }
-    throw new Error(msg);
+    if (resp.status === 401) {
+      setCsrfToken(null);
+    }
+    throw new ApiError(msg, resp.status);
   }
 
   return resp.json() as Promise<T>;

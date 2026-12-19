@@ -1,12 +1,29 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { BookOpen, Github, KeyRound, Lock, ShieldCheck, Sparkles } from "lucide-react";
 import { Navbar } from "@/components/Navbar";
 import { SakuraButton } from "@/components/SakuraButton";
 import { fetchMe, getGitHubLoginUrl, logoutUser } from "@/lib/api";
 import type { QuotaSummary, UserInfo } from "@/lib/types";
+
+function SessionNotice() {
+  const searchParams = useSearchParams();
+  if (searchParams.get("reason") !== "session_expired") return null;
+  return (
+    <div
+      className="rounded-xl p-3.5 text-sm border"
+      style={{
+        backgroundColor: "var(--sev-medium-bg)",
+        borderColor: "var(--sev-medium)",
+      }}
+    >
+      Your session expired or your GitHub sign-in was revoked. Please sign in with GitHub again.
+    </div>
+  );
+}
 
 export default function HomePage() {
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -86,6 +103,10 @@ export default function HomePage() {
           </div>
 
           {loginError && <p className="text-sm text-red-400">{loginError}</p>}
+
+          <Suspense fallback={null}>
+            <SessionNotice />
+          </Suspense>
 
           <p className="text-xs pt-2" style={{ color: "var(--text-muted)" }}>
             Note: Automated scanners and AI tutoring help find common issues, but never guarantee that any code is

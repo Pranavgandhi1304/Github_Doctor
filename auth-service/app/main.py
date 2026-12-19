@@ -1,7 +1,9 @@
 """FastAPI entrypoint for auth-service."""
 
+import base64
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import re
@@ -149,12 +151,24 @@ def create_app(settings_override: Settings | None = None, github_client_override
                 detail="GitHub OAuth is not configured (missing GITHUB_CLIENT_ID)",
             )
         state = generate_random_token(24)
-        await state_store.set(f"oauth_state:{state}", "valid", ex=600)
+        code_verifier = generate_random_token(48)
+        code_challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        await state_store.set(
+            f"oauth_state:{state}",
+            json.dumps({"code_verifier": code_verifier}),
+            ex=600,
+        )
         url = gh_client.build_authorize_url(
             client_id=settings.github_client_id,
             redirect_uri=settings.github_oauth_redirect_uri,
-            scopes=settings.github_oauth_scopes,
+            scopes="read:user",
             state=state,
+            code_challenge=code_challenge,
+            code_challenge_method="S256",
         )
         return {"authorize_url": url, "state": state}
 
@@ -169,16 +183,28 @@ def create_app(settings_override: Settings | None = None, github_client_override
         if not state_val:
             await write_audit(db, "oauth_callback", "denied", meta={"reason": "invalid_state"})
             await db.commit()
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired OAuth state")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or expired OAuth state. Please try signing in again.",
+            )
+
+        code_verifier: str | None = None
+        try:
+            parsed_state = json.loads(state_val)
+            if isinstance(parsed_state, dict):
+                code_verifier = parsed_state.get("code_verifier")
+        except (TypeError, ValueError):
+            code_verifier = None
 
         token_data = await gh_client.exchange_code(
             client_id=settings.github_client_id,
             client_secret=settings.github_client_secret,
             code=payload.code,
             redirect_uri=settings.github_oauth_redirect_uri,
+            code_verifier=code_verifier,
         )
         gh_access_token = token_data["access_token"]
-        gh_scopes = token_data.get("scope", settings.github_oauth_scopes)
+        gh_scopes = token_data.get("scope", "read:user")
         gh_user = await gh_client.get_authenticated_user(gh_access_token)
 
         github_user_id = int(gh_user["id"])
@@ -275,6 +301,11 @@ def create_app(settings_override: Settings | None = None, github_client_override
             await db.commit()
         return {"ok": True}
 
+    async def _revoke_user_sessions(db: AsyncSession, user_id: str) -> None:
+        await db.execute(delete(Session).where(Session.user_id == user_id))
+        await write_audit(db, action="token_revoked", outcome="sessions_cleared", actor_user_id=user_id)
+        await db.commit()
+
     @app.get("/internal/repos/by-username/{username}", dependencies=[Depends(require_gateway_or_internal)])
     async def repos_by_username(
         username: str,
@@ -285,7 +316,12 @@ def create_app(settings_override: Settings | None = None, github_client_override
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid GitHub username")
         user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
         token = cipher.decrypt(user.encrypted_github_token) if user else None
-        repos = await gh_client.list_user_repos(username, access_token=token)
+        try:
+            repos = await gh_client.list_user_repos(username, access_token=token)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_401_UNAUTHORIZED and user is not None:
+                await _revoke_user_sessions(db, user.id)
+            raise
         return {
             "repos": [
                 {
@@ -295,11 +331,11 @@ def create_app(settings_override: Settings | None = None, github_client_override
                     "description": r.get("description"),
                     "language": r.get("language"),
                     "size_kb": r.get("size", 0),
-                    "private": bool(r.get("private", False)),
+                    "private": False,
                     "updated_at": r.get("updated_at"),
                 }
                 for r in repos
-                if not r.get("fork", False)
+                if not r.get("fork", False) and not r.get("private", False)
             ]
         }
 
@@ -309,7 +345,12 @@ def create_app(settings_override: Settings | None = None, github_client_override
         if not user:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
         token = cipher.decrypt(user.encrypted_github_token)
-        repos = await gh_client.list_owned_repos(token)
+        try:
+            repos = await gh_client.list_owned_repos(token)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+                await _revoke_user_sessions(db, user.id)
+            raise
         return {
             "repos": [
                 {
@@ -318,10 +359,11 @@ def create_app(settings_override: Settings | None = None, github_client_override
                     "html_url": r["html_url"],
                     "language": r.get("language"),
                     "size_kb": r.get("size", 0),
-                    "private": bool(r.get("private", False)),
+                    "private": False,
                     "updated_at": r.get("updated_at"),
                 }
                 for r in repos
+                if not r.get("private", False)
             ]
         }
 
@@ -333,7 +375,12 @@ def create_app(settings_override: Settings | None = None, github_client_override
         if not user:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
         token = cipher.decrypt(user.encrypted_github_token)
-        details = await gh_client.get_repo_details_and_permissions(payload.owner, payload.repo, access_token=token)
+        try:
+            details = await gh_client.get_repo_details_and_permissions(payload.owner, payload.repo, access_token=token)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+                await _revoke_user_sessions(db, user.id)
+            raise
         await write_audit(
             db,
             action="repo_access_check",

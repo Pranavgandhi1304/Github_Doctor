@@ -3,7 +3,27 @@
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
+
+
+class CompatUUID(TypeDecorator):
+    """Stores native UUID on PostgreSQL (matching db/init.sql) and String(36) on SQLite."""
+
+    impl = String(36)
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(PG_UUID(as_uuid=False))
+        return dialect.type_descriptor(String(36))
+
+    def process_bind_param(self, value, _dialect):
+        return None if value is None else str(value)
+
+    def process_result_value(self, value, _dialect):
+        return None if value is None else str(value)
 
 
 def utcnow() -> datetime:
@@ -17,8 +37,8 @@ class Base(DeclarativeBase):
 class Scan(Base):
     __tablename__ = "scans"
 
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    user_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    id: Mapped[str] = mapped_column(CompatUUID(), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(CompatUUID(), nullable=False, index=True)
     github_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     repo_full_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     repo_url: Mapped[str] = mapped_column(Text, nullable=False)
@@ -30,7 +50,7 @@ class Scan(Base):
     has_security_access: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_cached_hit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     rules_version: Mapped[str] = mapped_column(String(32), default="v1", nullable=False)
-    profile_health_batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    profile_health_batch_id: Mapped[str | None] = mapped_column(CompatUUID(), nullable=True, index=True)
     summary_counts: Mapped[dict] = mapped_column(
         JSON, default=lambda: {"critical": 0, "high": 0, "medium": 0, "low": 0}
     )
@@ -42,8 +62,8 @@ class Scan(Base):
 class Finding(Base):
     __tablename__ = "findings"
 
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    scan_id: Mapped[str] = mapped_column(String(36), ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True)
+    id: Mapped[str] = mapped_column(CompatUUID(), primary_key=True, default=lambda: str(uuid.uuid4()))
+    scan_id: Mapped[str] = mapped_column(CompatUUID(), ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True)
     fingerprint: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     scanners: Mapped[list] = mapped_column(JSON, default=list)
     category: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -80,8 +100,8 @@ class Finding(Base):
 class ProfileHealthReport(Base):
     __tablename__ = "profile_health_reports"
 
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    user_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    id: Mapped[str] = mapped_column(CompatUUID(), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(CompatUUID(), nullable=False, index=True)
     github_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
     repo_list: Mapped[list] = mapped_column(JSON, default=list)

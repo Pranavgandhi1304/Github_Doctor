@@ -9,7 +9,11 @@ through report-service, fetches the report through the public gateway API, and
 prints bugs caught, missed, and false alarms.
 
 Usage (from repo root with `docker compose up -d` running):
-    python scripts/smoke_test_compose.py
+    TEST_MODE=1 python scripts/smoke_test_compose.py
+
+Refuses to run unless TEST_MODE=1/true is set, and refuses to run if any
+production flag (ENVIRONMENT/APP_ENV/NODE_ENV=production or COOKIE_SECURE=true)
+is enabled.
 """
 
 from __future__ import annotations
@@ -21,11 +25,8 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
-import sys
 import tempfile
 import uuid
-
-import httpx
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TEST_PROJECT_DIR = REPO_ROOT / "test-project"
@@ -169,17 +170,39 @@ print(json.dumps({{"errors": errors, "findings": merged}}))
         )
 
 
-def save_via_report_service_and_fetch_via_gateway(
+def _is_truthy(val: str) -> bool:
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def enforce_test_mode_guard(env: dict[str, str]) -> None:
+    """Explicit test-only auth bypass guard: disabled unless TEST_MODE is set, blocked in prod."""
+    test_mode = _is_truthy(env.get("TEST_MODE", ""))
+    is_prod = (
+        env.get("ENVIRONMENT", "").strip().lower() in {"prod", "production"}
+        or env.get("APP_ENV", "").strip().lower() in {"prod", "production"}
+        or env.get("NODE_ENV", "").strip().lower() in {"prod", "production"}
+        or _is_truthy(env.get("COOKIE_SECURE", ""))
+    )
+    if is_prod and test_mode:
+        raise RuntimeError(
+            "TEST_MODE cannot be used when ENVIRONMENT/APP_ENV/NODE_ENV=production or COOKIE_SECURE=true"
+        )
+    if not test_mode:
+        raise RuntimeError(
+            "Smoke test uses a test-only auth bypass and is disabled by default. "
+            "Set TEST_MODE=1 to run it in a non-production environment."
+        )
+
+
+def save_via_report_service_and_fetch(
     env: dict[str, str],
     scan_id: str,
     user_id: str,
-    github_user_id: int,
-    raw_session_token: str,
     findings: list[dict],
     dep_status: str,
     dep_error: str | None,
 ) -> dict:
-    """Persist scan findings through report-service and read back via public gateway."""
+    """Persist scan findings through report-service and read back via report-service."""
     persist_script = """
 import json, os, sys
 import httpx
@@ -215,18 +238,36 @@ print(json.dumps({"ok": True}))
         }),
     )
 
-    gateway_url = env.get("GATEWAY_PUBLIC_URL", "http://localhost:8000").rstrip("/")
-    with httpx.Client(timeout=20.0) as client:
-        resp = client.get(
-            f"{gateway_url}/api/scans/{scan_id}",
-            cookies={"cd_session": raw_session_token},
-        )
-        resp.raise_for_status()
-        return resp.json()
+    # Read back report via gateway-signed Ed25519 call directly to report-service
+    # (avoids hitting live GitHub API with the test-only mocked token).
+    read_script = """
+import json, os, sys
+import httpx
+from app.service_auth import create_service_token
+
+payload = json.loads(sys.stdin.read())
+priv = os.environ["SERVICE_PRIVATE_KEY"]
+base = os.environ["REPORT_SERVICE_URL"]
+tok = create_service_token("gateway", "report-service", priv)
+r = httpx.get(
+    f"{base}/internal/scans/{payload['scan_id']}",
+    params={"user_id": payload["user_id"], "has_security_access": "true"},
+    headers={"X-Service-Token": tok},
+    timeout=20.0,
+)
+r.raise_for_status()
+print(json.dumps(r.json()))
+"""
+    proc = run(
+        ["docker", "compose", "exec", "-T", "gateway", "python", "-c", read_script],
+        input_text=json.dumps({"scan_id": scan_id, "user_id": user_id}),
+    )
+    return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
 def main() -> int:
     env = load_env(ENV_FILE)
+    enforce_test_mode_guard(env)
     session_secret = env.get("SESSION_SECRET", "")
     if not session_secret:
         raise RuntimeError("SESSION_SECRET must be set in .env")
@@ -237,7 +278,7 @@ def main() -> int:
     errors: dict = scan_output["errors"]
     findings: list[dict] = scan_output["findings"]
 
-    # 2. Create mocked GitHub user + session + scan row in PostgreSQL
+    # 2. TEST_MODE-only: insert temporary test user + session + scan row in PostgreSQL
     user_id = str(uuid.uuid4())
     scan_id = str(uuid.uuid4())
     github_user_id = 999_000_000 + secrets.randbelow(999_999)
@@ -260,8 +301,8 @@ def main() -> int:
 
         dep_error = errors.get("osv-scanner")
         dep_status = "unavailable" if dep_error else "ok"
-        report = save_via_report_service_and_fetch_via_gateway(
-            env, scan_id, user_id, github_user_id, raw_session_token, findings, dep_status, dep_error
+        report = save_via_report_service_and_fetch(
+            env, scan_id, user_id, findings, dep_status, dep_error
         )
     finally:
         psql(

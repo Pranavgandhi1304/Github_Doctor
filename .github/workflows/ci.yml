@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python-services:
+    name: Python tests (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - auth-service
+          - ai-service
+          - report-service
+          - gateway
+    defaults:
+      run:
+        working-directory: ${{ matrix.service }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ${{ matrix.service }}/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest
+        run: pytest -v
+
+  scanner-worker:
+    name: Python tests (scanner-worker + Semgrep + Gitleaks + OSV)
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: "8.21.2"
+      OSV_VERSION: "1.9.1"
+      SEMGREP_SEND_METRICS: "off"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scanner-worker/requirements.txt
+
+      - name: Install Gitleaks and OSV-Scanner
+        run: |
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin gitleaks
+          curl -sSL "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64" \
+            -o /tmp/osv-scanner
+          sudo install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
+          gitleaks version
+          osv-scanner --version
+
+      - name: Install Python dependencies and Semgrep
+        working-directory: scanner-worker
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt semgrep==1.99.0 "setuptools<81"
+
+      - name: Download OSV offline databases (PyPI & npm)
+        working-directory: scanner-worker
+        env:
+          RULES_DIR: /tmp/codedoctor_rules_cache
+          OSV_DB_DIR: /tmp/codedoctor_rules_cache/osv
+        run: python update_rules.py
+
+      - name: Run scanner-worker pytest (all scanners required)
+        working-directory: scanner-worker
+        env:
+          REQUIRE_ALL_SCANNERS: "1"
+          OSV_DB_DIR: /tmp/codedoctor_rules_cache/osv
+        run: pytest -v
+
+  frontend:
+    name: Frontend (test, lint, typecheck, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Build Next.js app
+        run: npm run build

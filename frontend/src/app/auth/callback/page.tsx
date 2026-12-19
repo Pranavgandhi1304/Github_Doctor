@@ -8,13 +8,25 @@ import { completeGitHubCallback } from "@/lib/api";
 function CallbackInner() {
   const params = useSearchParams();
   const router = useRouter();
-  const [error, setError] = useState<string | null>(null);
+  const code = params.get("code");
+  const state = params.get("state");
+  const oauthError = params.get("error");
+  const oauthErrorDesc = params.get("error_description");
+  const [callbackError, setCallbackError] = useState<string | null>(null);
+
+  let derivedError: string | null = callbackError;
+  if (!derivedError && oauthError) {
+    if (oauthError === "access_denied") {
+      derivedError = "GitHub sign-in was cancelled or denied. You can return home and try again whenever you are ready.";
+    } else {
+      derivedError = oauthErrorDesc || "GitHub sign-in could not be completed. Please try again.";
+    }
+  } else if (!derivedError && (!code || !state)) {
+    derivedError = "Missing GitHub OAuth code or state parameter. Please start sign-in from the home page.";
+  }
 
   useEffect(() => {
-    const code = params.get("code");
-    const state = params.get("state");
-    if (!code || !state) {
-      setError("Missing GitHub OAuth code or state parameter.");
+    if (oauthError || !code || !state) {
       return;
     }
     completeGitHubCallback(code, state)
@@ -22,9 +34,11 @@ function CallbackInner() {
         router.replace("/scan");
       })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : "GitHub sign-in failed");
+        setCallbackError(err instanceof Error ? err.message : "GitHub sign-in failed");
       });
-  }, [params, router]);
+  }, [code, state, oauthError, router]);
+
+  const error = derivedError;
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4">

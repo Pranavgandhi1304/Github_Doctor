@@ -29,11 +29,25 @@ def _safe_env() -> dict[str, str]:
         Path.home() / "AppData" / "Roaming" / "Python" / f"Python{sys.version_info.major}{sys.version_info.minor}" / "Scripts"
     )
     path = f"{scripts_dir}{os.pathsep}{user_scripts_dir}{os.pathsep}{path}"
+    tmp_root = tempfile.gettempdir()
+    semgrep_dir = os.path.join(tmp_root, "semgrep")
+    xdg_config = os.path.join(tmp_root, ".config")
+    xdg_cache = os.path.join(tmp_root, ".cache")
+    if os.name != "nt":
+        for d in (semgrep_dir, xdg_config, xdg_cache):
+            os.makedirs(d, exist_ok=True)
+    home = os.environ.get("HOME", tmp_root)
+    if os.name != "nt" and not os.access(home, os.W_OK):
+        home = tmp_root
     env = {
         "PATH": path,
         "SEMGREP_SEND_METRICS": "off",
         "SEMGREP_DISABLE_VERSION_CHECK": "1",
-        "HOME": os.environ.get("HOME", "/tmp"),
+        "SEMGREP_SETTINGS_FILE": os.path.join(semgrep_dir, "settings.yml"),
+        "SEMGREP_USER_LOG_FILE": os.path.join(semgrep_dir, "semgrep.log"),
+        "XDG_CONFIG_HOME": xdg_config,
+        "XDG_CACHE_HOME": xdg_cache,
+        "HOME": home,
     }
     for win_var in ("SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PYTHONIOENCODING"):
         if win_var in os.environ:
@@ -67,7 +81,12 @@ def _read_code_context(file_path: Path, start_line: int, end_line: int, context_
 
 
 def validate_semgrep_rules(rules_dir: Path, timeout_seconds: int = 45) -> list[Path]:
-    """Validate every YAML rule file in rules_dir with Semgrep; fail loudly on any error."""
+    """Validate every YAML rule file in rules_dir offline with Semgrep; fail loudly on any error.
+
+    Uses a local parse/compile run against empty probe files instead of `--validate`
+    because Semgrep's `--validate` fetches `p/semgrep-rule-lints` from semgrep.dev,
+    which is blocked inside the egress-restricted scanner-worker container.
+    """
     base = _semgrep_base_cmd()
     if not base:
         raise ScannerExecutionError("Semgrep CLI is not installed in this environment")
@@ -76,27 +95,50 @@ def validate_semgrep_rules(rules_dir: Path, timeout_seconds: int = 45) -> list[P
     if not rule_files:
         raise ScannerExecutionError(f"No Semgrep rule files found in {rules_dir}")
 
-    for rule_file in rule_files:
-        cmd = [*base, "--validate", "--disable-version-check", "--metrics=off", "--config", str(rule_file), "--json"]
-        proc = subprocess.run(
-            cmd,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            env=_safe_env(),
-        )
-        errors: list[str] = []
-        if proc.stdout.strip():
-            try:
-                parsed = json.loads(proc.stdout)
-                for err in parsed.get("errors", []):
-                    errors.append(str(err.get("message") or err.get("long_msg") or err))
-            except json.JSONDecodeError:
-                pass
-        if proc.returncode != 0 or errors:
-            detail = "; ".join(errors) if errors else (proc.stderr.strip() or proc.stdout.strip())
-            raise ScannerExecutionError(f"Semgrep rule validation failed for {rule_file.name}: {detail}")
+    with tempfile.TemporaryDirectory(prefix="semgrep_validate_") as tmp:
+        probe_dir = Path(tmp)
+        probe_files = []
+        for name in ("probe.py", "probe.js", "probe.ts"):
+            p = probe_dir / name
+            p.write_text("", encoding="utf-8")
+            probe_files.append(str(p))
+
+        for rule_file in rule_files:
+            cmd = [
+                *base,
+                "--config",
+                str(rule_file),
+                "--json",
+                "--quiet",
+                "--no-git-ignore",
+                "--disable-version-check",
+                "--metrics=off",
+                *probe_files,
+            ]
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                env=_safe_env(),
+            )
+            errors: list[str] = []
+            if proc.stdout.strip():
+                try:
+                    parsed = json.loads(proc.stdout)
+                    for err in parsed.get("errors", []):
+                        errors.append(str(err.get("message") or err.get("long_msg") or err))
+                except json.JSONDecodeError as exc:
+                    errors.append(f"Invalid JSON from Semgrep: {exc}")
+            elif proc.returncode not in (0, 1):
+                errors.append(proc.stderr.strip() or f"exit code {proc.returncode}")
+            else:
+                errors.append(proc.stderr.strip() or "Semgrep produced no JSON output")
+
+            if proc.returncode not in (0, 1) or errors:
+                detail = "; ".join(errors) if errors else (proc.stderr.strip() or proc.stdout.strip())
+                raise ScannerExecutionError(f"Semgrep rule validation failed for {rule_file.name}: {detail}")
 
     return rule_files
 
@@ -145,10 +187,15 @@ def run_semgrep(target_dir: Path, rules_dir: Path, timeout_seconds: int = 90) ->
         raise ScannerExecutionError(
             f"Semgrep exited with code {proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}"
         )
+    if not proc.stdout or not proc.stdout.strip():
+        detail = proc.stderr.strip() or f"exit code {proc.returncode} with empty stdout"
+        raise ScannerExecutionError(f"Semgrep produced no JSON output: {detail}")
     try:
-        data = json.loads(proc.stdout or "{}")
+        data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise ScannerExecutionError(f"Semgrep returned invalid JSON: {exc}") from exc
+    if not isinstance(data, dict) or "results" not in data:
+        raise ScannerExecutionError("Semgrep returned unexpected JSON structure (missing 'results')")
 
     semgrep_errors = data.get("errors") or []
     if semgrep_errors:

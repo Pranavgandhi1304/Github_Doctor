@@ -22,7 +22,7 @@ RUN curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAK
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt semgrep==1.99.0
+RUN pip install --no-cache-dir -r requirements.txt semgrep==1.99.0 "setuptools<81"
 
 COPY rules ./rules
 COPY gitleaks.toml ./gitleaks.toml

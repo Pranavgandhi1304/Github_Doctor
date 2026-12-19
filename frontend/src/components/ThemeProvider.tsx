@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useState, useSyncExternalStore } from "react";
 import {
   ACCENT_PALETTE,
   type AccentColor,
@@ -8,6 +8,31 @@ import {
   getAccentById,
   pickNextAccent,
 } from "@/lib/theme";
+
+const themeListeners = new Set<() => void>();
+
+function subscribeThemeStore(onStoreChange: () => void) {
+  themeListeners.add(onStoreChange);
+  window.addEventListener("storage", onStoreChange);
+  return () => {
+    themeListeners.delete(onStoreChange);
+    window.removeEventListener("storage", onStoreChange);
+  };
+}
+
+function notifyThemeStore() {
+  for (const listener of themeListeners) {
+    listener();
+  }
+}
+
+function readThemeSnapshot(): ThemeMode {
+  return localStorage.getItem("cd_theme") === "light" ? "light" : "dark";
+}
+
+function readAccentIdSnapshot(): string | null {
+  return localStorage.getItem("cd_accent");
+}
 
 interface ThemeContextValue {
   theme: ThemeMode;
@@ -40,38 +65,29 @@ function applyCssTokens(theme: ThemeMode, accent: AccentColor) {
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setTheme] = useState<ThemeMode>("dark");
-  const [accent, setAccent] = useState<AccentColor>(ACCENT_PALETTE[0]);
+  const theme = useSyncExternalStore<ThemeMode>(subscribeThemeStore, readThemeSnapshot, () => "dark");
+  const accentId = useSyncExternalStore(subscribeThemeStore, readAccentIdSnapshot, () => ACCENT_PALETTE[0].id);
+  const accent = getAccentById(accentId);
   const [petalTintUntil, setPetalTintUntil] = useState<number>(0);
 
   useEffect(() => {
-    const savedTheme = (localStorage.getItem("cd_theme") as ThemeMode | null) || "dark";
-    const savedAccentId = localStorage.getItem("cd_accent");
-    const resolvedTheme: ThemeMode = savedTheme === "light" ? "light" : "dark";
-    const resolvedAccent = getAccentById(savedAccentId);
-    setTheme(resolvedTheme);
-    setAccent(resolvedAccent);
-    applyCssTokens(resolvedTheme, resolvedAccent);
-  }, []);
+    applyCssTokens(theme, accent);
+  }, [theme, accent]);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next: ThemeMode = prev === "dark" ? "light" : "dark";
-      localStorage.setItem("cd_theme", next);
-      applyCssTokens(next, accent);
-      return next;
-    });
-  }, [accent]);
+    const next: ThemeMode = theme === "dark" ? "light" : "dark";
+    localStorage.setItem("cd_theme", next);
+    applyCssTokens(next, accent);
+    notifyThemeStore();
+  }, [theme, accent]);
 
   const cycleAccent = useCallback(() => {
-    setAccent((prev) => {
-      const next = pickNextAccent(prev.id);
-      localStorage.setItem("cd_accent", next.id);
-      applyCssTokens(theme, next);
-      setPetalTintUntil(Date.now() + 1800);
-      return next;
-    });
-  }, [theme]);
+    const next = pickNextAccent(accent.id);
+    localStorage.setItem("cd_accent", next.id);
+    applyCssTokens(theme, next);
+    setPetalTintUntil(Date.now() + 1800);
+    notifyThemeStore();
+  }, [theme, accent.id]);
 
   return (
     <ThemeContext.Provider value={{ theme, toggleTheme, accent, cycleAccent, petalTintUntil }}>

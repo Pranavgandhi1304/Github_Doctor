@@ -16,7 +16,7 @@ import { LeakedKeyGuideModal } from "@/components/LeakedKeyGuide";
 import { Navbar } from "@/components/Navbar";
 import { ProofOfBugModal } from "@/components/ProofOfBugModal";
 import { ScanProgress } from "@/components/ScanProgress";
-import { fetchMe, getScanReport, logoutUser } from "@/lib/api";
+import { ApiError, fetchMe, getScanReport, logoutUser } from "@/lib/api";
 import type {
   ProofOfBug,
   QuotaSummary,
@@ -48,9 +48,13 @@ export default function ScanReportPage() {
       const data = await getScanReport(scanId);
       setReport(data);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/?reason=session_expired");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load scan report");
     }
-  }, [scanId]);
+  }, [scanId, router]);
 
   useEffect(() => {
     fetchMe()

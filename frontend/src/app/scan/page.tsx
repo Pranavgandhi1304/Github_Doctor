@@ -7,8 +7,10 @@ import { Navbar } from "@/components/Navbar";
 import { SakuraButton } from "@/components/SakuraButton";
 import { ScanProgress } from "@/components/ScanProgress";
 import {
+  ApiError,
   fetchMe,
   getScanReport,
+  listOwnedRepos,
   listUserRepos,
   logoutUser,
   startScan,
@@ -30,10 +32,20 @@ export default function ScanPage() {
 
   useEffect(() => {
     fetchMe()
-      .then((res) => {
+      .then(async (res) => {
         setUser(res.user);
         setQuota(res.quota);
         setGhUsername(res.user.username);
+        try {
+          const owned = await listOwnedRepos();
+          setRepos(owned.repos);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            router.replace("/?reason=session_expired");
+            return;
+          }
+          setError(err instanceof Error ? err.message : "Failed to load your repositories");
+        }
       })
       .catch(() => {
         router.replace("/");
@@ -61,8 +73,12 @@ export default function ScanPage() {
           const me = await fetchMe();
           setQuota(me.quota);
         }
-      } catch {
-        // retry on next tick
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          clearInterval(timer);
+          router.replace("/?reason=session_expired");
+        }
+        // retry on next tick for transient errors
       }
     }, 2000);
     return () => clearInterval(timer);
@@ -79,6 +95,10 @@ export default function ScanPage() {
         router.push(`/scans/${res.scan.id}`);
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/?reason=session_expired");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to start scan");
     } finally {
       setSubmitting(false);
@@ -94,6 +114,10 @@ export default function ScanPage() {
       const res = await listUserRepos(ghUsername.trim());
       setRepos(res.repos);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/?reason=session_expired");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load repositories");
     } finally {
       setLoadingRepos(false);
@@ -112,7 +136,7 @@ export default function ScanPage() {
         <div className="space-y-1">
           <h1 className="font-display text-3xl font-bold">Scan a GitHub Repository</h1>
           <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            Supports Python, JavaScript, and TypeScript repositories on github.com. Up to 5 scans per rolling 5 hours.
+            Supports public Python, JavaScript, and TypeScript repositories on github.com. Up to 5 scans per rolling 5 hours.
           </p>
         </div>
 

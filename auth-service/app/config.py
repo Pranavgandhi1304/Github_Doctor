@@ -1,6 +1,6 @@
 """Configuration and strict startup validation for auth-service."""
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 from app.service_auth import (
@@ -9,6 +9,14 @@ from app.service_auth import (
     validate_fernet_key,
     validate_secret_string,
 )
+
+_PROD_ENV_VALUES = {"prod", "production"}
+
+
+def _is_truthy(val: str | bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
 
 
 class Settings(BaseSettings):
@@ -32,8 +40,33 @@ class Settings(BaseSettings):
     session_ttl_seconds: int = 86400 * 7
     github_api_base: str = "https://api.github.com"
     github_oauth_base: str = "https://github.com"
+    test_mode: bool = False
+    environment: str = "development"
+    app_env: str = ""
+    node_env: str = ""
+    cookie_secure: bool = False
 
     model_config = {"env_prefix": "", "extra": "ignore"}
+
+    @model_validator(mode="after")
+    def _block_test_mode_in_production(self) -> "Settings":
+        is_prod = (
+            self.environment.strip().lower() in _PROD_ENV_VALUES
+            or self.app_env.strip().lower() in _PROD_ENV_VALUES
+            or self.node_env.strip().lower() in _PROD_ENV_VALUES
+            or _is_truthy(self.cookie_secure)
+        )
+        if _is_truthy(self.test_mode) and is_prod:
+            raise ValueError("TEST_MODE cannot be enabled when a production flag or COOKIE_SECURE=true is set")
+        return self
+
+    @field_validator("github_oauth_scopes")
+    @classmethod
+    def _enforce_min_scope(cls, v: str) -> str:
+        scopes = [s.strip() for s in v.split() if s.strip()]
+        if scopes != ["read:user"]:
+            raise ValueError("Only minimum GitHub OAuth scope 'read:user' is allowed")
+        return "read:user"
 
     @field_validator("session_secret")
     @classmethod

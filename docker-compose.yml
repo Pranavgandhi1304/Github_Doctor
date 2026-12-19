@@ -57,6 +57,9 @@ services:
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?GITHUB_CLIENT_SECRET must be set in .env}
       GITHUB_OAUTH_REDIRECT_URI: ${GITHUB_OAUTH_REDIRECT_URI:-http://localhost:3000/auth/callback}
       GITHUB_OAUTH_SCOPES: ${GITHUB_OAUTH_SCOPES:-read:user}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      TEST_MODE: ${TEST_MODE:-false}
       SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set in .env}
       CSRF_SECRET: ${CSRF_SECRET:?CSRF_SECRET must be set in .env}
       TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?TOKEN_ENCRYPTION_KEY must be set in .env}
@@ -192,6 +195,7 @@ services:
       - "8000:8000"
     environment:
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       SERVICE_PRIVATE_KEY: ${GATEWAY_PRIVATE_KEY:?GATEWAY_PRIVATE_KEY must be set}
       AUTH_SERVICE_URL: http://auth-service:8003

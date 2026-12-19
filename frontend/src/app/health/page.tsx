@@ -6,6 +6,7 @@ import { Activity, CheckSquare, Loader2, TrendingDown } from "lucide-react";
 import { Navbar } from "@/components/Navbar";
 import { SakuraButton } from "@/components/SakuraButton";
 import {
+  ApiError,
   createHealthReport,
   fetchMe,
   listHealthReports,
@@ -37,7 +38,13 @@ export default function ProfileHealthPage() {
         setQuota(res.quota);
         return loadHealthData();
       })
-      .catch(() => router.replace("/"));
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/?reason=session_expired");
+          return;
+        }
+        router.replace("/");
+      });
   }, [router]);
 
   // Poll while any health report is running
@@ -57,10 +64,12 @@ export default function ProfileHealthPage() {
     return () => clearInterval(timer);
   }, [reports]);
 
+  const maxSelectable = Math.max(0, Math.min(5, quota?.scans.remaining ?? 5));
+
   const toggleRepo = (url: string) => {
     setSelectedUrls((prev) => {
       if (prev.includes(url)) return prev.filter((u) => u !== url);
-      if (prev.length >= 5) return prev;
+      if (prev.length >= maxSelectable) return prev;
       return [...prev, url];
     });
   };
@@ -76,6 +85,10 @@ export default function ProfileHealthPage() {
       const reps = await listHealthReports();
       setReports(reps.reports);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/?reason=session_expired");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to start Profile Health scan");
     } finally {
       setSubmitting(false);
@@ -119,7 +132,7 @@ export default function ProfileHealthPage() {
         <section className="sakura-surface rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-display text-xl font-semibold">
-              Select Owned Repositories ({selectedUrls.length}/5 selected)
+              Select Your Public Owned Repositories ({selectedUrls.length}/{maxSelectable} allowed by quota)
             </h2>
             <SakuraButton
               type="button"

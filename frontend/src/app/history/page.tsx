@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, History as HistoryIcon } from "lucide-react";
 import { Navbar } from "@/components/Navbar";
-import { fetchMe, listScans, logoutUser } from "@/lib/api";
+import { ApiError, fetchMe, listScans, logoutUser } from "@/lib/api";
 import type { QuotaSummary, ScanRecord, UserInfo } from "@/lib/types";
 
 export default function HistoryPage() {
@@ -23,7 +23,13 @@ export default function HistoryPage() {
         const list = await listScans();
         setScans(list.scans);
       })
-      .catch(() => router.replace("/"))
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/?reason=session_expired");
+          return;
+        }
+        router.replace("/");
+      })
       .finally(() => setLoading(false));
   }, [router]);
 

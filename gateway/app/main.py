@@ -21,6 +21,7 @@ from app.validation import (
 )
 
 SESSION_COOKIE_NAME = "cd_session"
+OAUTH_STATE_COOKIE_NAME = "cd_oauth_state"
 
 
 def create_app(
@@ -148,11 +149,31 @@ def create_app(
         return {"status": "ok", "service": "gateway"}
 
     @app.get("/api/auth/github/login")
-    async def github_login() -> dict:
-        return await call_service("POST", settings.auth_service_url, "/internal/oauth/login", "auth-service")
+    async def github_login(response: Response) -> dict:
+        data = await call_service("POST", settings.auth_service_url, "/internal/oauth/login", "auth-service")
+        response.set_cookie(
+            key=OAUTH_STATE_COOKIE_NAME,
+            value=data["state"],
+            httponly=True,
+            samesite="lax",
+            secure=settings.cookie_secure,
+            max_age=600,
+            path="/",
+        )
+        return data
 
     @app.post("/api/auth/github/callback")
-    async def github_callback(payload: OAuthCallbackIn, response: Response) -> dict:
+    async def github_callback(
+        payload: OAuthCallbackIn,
+        response: Response,
+        cd_oauth_state: str | None = Cookie(default=None, alias=OAUTH_STATE_COOKIE_NAME),
+    ) -> dict:
+        response.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
+        if not cd_oauth_state or not hmac.compare_digest(cd_oauth_state, payload.state):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or expired OAuth state. Please try signing in again.",
+            )
         data = await call_service(
             "POST",
             settings.auth_service_url,
@@ -246,6 +267,11 @@ def create_app(
             "auth-service",
             json_body={"user_id": user["user_id"], "owner": owner, "repo": repo},
         )
+        if repo_details.get("private"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Private repositories are not supported yet. Please select a public repository.",
+            )
         if int(repo_details.get("size_kb", 0)) > settings.max_repo_size_mb * 1024:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -318,12 +344,43 @@ def create_app(
     @app.get("/api/scans/{scan_id}")
     async def get_scan(scan_id: str, user: dict[str, Any] = Depends(get_current_user)) -> dict:
         clean_id = validate_resource_id(scan_id, "scan_id")
+        # Fetch initial report to enforce ownership before making GitHub permission check
+        initial = await call_service(
+            "GET",
+            settings.report_service_url,
+            f"/internal/scans/{clean_id}",
+            "report-service",
+            params={"user_id": user["user_id"], "has_security_access": "false"},
+        )
+        repo_url = (initial.get("scan") or {}).get("repo_url", "")
+        live_has_security_access = False
+        if repo_url:
+            try:
+                owner, repo, _ = parse_and_validate_github_url(repo_url)
+                perms = await call_service(
+                    "POST",
+                    settings.auth_service_url,
+                    "/internal/repos/check-access",
+                    "auth-service",
+                    json_body={"user_id": user["user_id"], "owner": owner, "repo": repo},
+                )
+                live_has_security_access = bool(perms.get("has_security_access", False)) and not bool(
+                    perms.get("private", False)
+                )
+            except HTTPException as exc:
+                if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+                    raise
+                # Fail closed on GitHub errors/rate-limits/revoked access
+                live_has_security_access = False
+
+        if not live_has_security_access:
+            return initial
         return await call_service(
             "GET",
             settings.report_service_url,
             f"/internal/scans/{clean_id}",
             "report-service",
-            params={"user_id": user["user_id"]},
+            params={"user_id": user["user_id"], "has_security_access": "true"},
         )
 
     @app.post("/api/scans/{scan_id}/findings/{finding_id}/feedback")
@@ -436,6 +493,11 @@ def create_app(
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail=f"{details['full_name']} exceeds {settings.max_repo_size_mb} MB limit.",
+                    )
+                if details.get("private"):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Private repositories are not supported yet. Please select a public repository.",
                     )
                 scan_id = str(uuid.uuid4())
                 ok, info = await quota.reserve_scan_slot(github_user_id, scan_id)

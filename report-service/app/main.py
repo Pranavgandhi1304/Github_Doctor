@@ -405,23 +405,33 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def get_scan_report(
         scan_id: str,
         user_id: str = Query(...),
+        has_security_access: bool | None = Query(default=None),
         db: AsyncSession = Depends(get_db),
     ) -> dict:
         scan = (await db.execute(select(Scan).where(Scan.id == scan_id))).scalar_one_or_none()
         scan = assert_scan_owner(scan, user_id)
+        effective_access = scan.has_security_access if has_security_access is None else has_security_access
         all_findings = (
             await db.execute(select(Finding).where(Finding.scan_id == scan.id))
         ).scalars().all()
-        visible_findings, redacted_count = filter_findings_for_user(scan, all_findings)
+        if effective_access:
+            visible_findings, redacted_count = all_findings, 0
+        else:
+            visible_findings = [f for f in all_findings if not f.is_security]
+            redacted_count = len(all_findings) - len(visible_findings)
         summary = compute_summary_counts(visible_findings)
 
         return {
-            "scan": {**_serialize_scan(scan), "summary_counts": summary},
+            "scan": {
+                **_serialize_scan(scan),
+                "has_security_access": effective_access,
+                "summary_counts": summary,
+            },
             "findings": [_serialize_finding(f) for f in visible_findings],
             "security_findings_redacted_count": redacted_count,
             "security_access_notice": (
                 None
-                if scan.has_security_access or redacted_count == 0
+                if effective_access or redacted_count == 0
                 else (
                     f"{redacted_count} security finding(s) hidden. "
                     "Security findings are only visible to repository admins or collaborators with push access."

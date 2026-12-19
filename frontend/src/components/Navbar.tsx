@@ -94,14 +94,35 @@ export function Navbar({ user, quota, onLogout }: NavbarProps) {
           </button>
 
           {user && onLogout && (
-            <button
-              type="button"
-              onClick={onLogout}
-              className="px-3 py-1.5 rounded-xl sakura-surface text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">@{user.username}</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 px-2.5 py-1 rounded-xl sakura-surface">
+                {user.avatar_url ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={user.avatar_url}
+                    alt={`${user.username} avatar`}
+                    referrerPolicy="no-referrer"
+                    className="w-6 h-6 rounded-full object-cover"
+                  />
+                ) : (
+                  <span
+                    className="w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold"
+                    style={{ backgroundColor: "var(--accent-btn-bg)", color: "var(--accent-btn-text)" }}
+                  >
+                    {user.username.slice(0, 1).toUpperCase()}
+                  </span>
+                )}
+                <span className="hidden sm:inline text-xs font-medium">@{user.username}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="px-3 py-1.5 rounded-xl sakura-surface text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Logout</span>
+              </button>
+            </div>
           )}
         </div>
       </div>
