@@ -187,6 +187,16 @@ export default function ScanReportPage() {
               </div>
             </header>
 
+            {report.dependency_scan_notice && (
+              <div className="sakura-surface rounded-2xl p-4 flex items-start gap-3 border border-amber-500/40">
+                <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-amber-400" />
+                <div className="text-sm">
+                  <p className="font-semibold">Dependency Scan Unavailable</p>
+                  <p style={{ color: "var(--text-muted)" }}>{report.dependency_scan_notice}</p>
+                </div>
+              </div>
+            )}
+
             {report.security_access_notice && (
               <div className="sakura-surface rounded-2xl p-4 flex items-start gap-3 border border-amber-500/40">
                 <Lock className="w-5 h-5 shrink-0 mt-0.5 text-amber-400" />

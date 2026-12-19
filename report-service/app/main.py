@@ -9,7 +9,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, sta
 import httpx
 from pydantic import BaseModel, Field
 import redis.asyncio as aioredis
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.access import assert_scan_owner, compute_summary_counts, filter_findings_for_user
@@ -79,6 +79,8 @@ def _serialize_scan(s: Scan) -> dict[str, Any]:
         "commit_sha": s.commit_sha,
         "status": s.status,
         "error_message": s.error_message,
+        "dependency_scan_status": s.dependency_scan_status,
+        "dependency_scan_error": s.dependency_scan_error,
         "has_security_access": s.has_security_access,
         "is_cached_hit": s.is_cached_hit,
         "rules_version": s.rules_version,
@@ -104,6 +106,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def lifespan(_: FastAPI):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            if conn.dialect.name == "postgresql":
+                await conn.execute(
+                    text("ALTER TABLE scans ADD COLUMN IF NOT EXISTS dependency_scan_status VARCHAR(32) NOT NULL DEFAULT 'ok'")
+                )
+                await conn.execute(
+                    text("ALTER TABLE scans ADD COLUMN IF NOT EXISTS dependency_scan_error TEXT")
+                )
         yield
         await redis_client.aclose()
         await engine.dispose()
@@ -147,6 +156,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         commit_sha: str | None = None
         rules_version: str = "v1"
         findings: list[dict[str, Any]]
+        dependency_scan_status: str = "ok"
+        dependency_scan_error: str | None = None
 
     class SaveAIResultsIn(BaseModel):
         results: list[dict[str, Any]]
@@ -184,6 +195,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     Scan.commit_sha == payload.commit_sha,
                     Scan.rules_version == settings.rules_version,
                     Scan.status == "done",
+                    Scan.dependency_scan_status == "ok",
                 )
                 .order_by(desc(Scan.completed_at))
                 .limit(1)
@@ -296,6 +308,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         if payload.commit_sha:
             scan.commit_sha = payload.commit_sha
         scan.rules_version = payload.rules_version
+        scan.dependency_scan_status = (
+            payload.dependency_scan_status
+            if payload.dependency_scan_status in ("ok", "unavailable")
+            else "unavailable"
+        )
+        scan.dependency_scan_error = redact_text(payload.dependency_scan_error)
 
         created: list[Finding] = []
         for item in payload.findings:
@@ -407,6 +425,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 else (
                     f"{redacted_count} security finding(s) hidden. "
                     "Security findings are only visible to repository admins or collaborators with push access."
+                )
+            ),
+            "dependency_scan_notice": (
+                None
+                if scan.dependency_scan_status != "unavailable"
+                else (
+                    f"Dependency scan unavailable: {scan.dependency_scan_error}"
+                    if scan.dependency_scan_error
+                    else "Dependency scan unavailable: OSV-Scanner could not complete offline vulnerability checks."
                 )
             ),
             "disclaimer": SAFETY_DISCLAIMER,

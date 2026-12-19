@@ -82,12 +82,31 @@ async def process_scan_job(job: dict[str, Any], settings: Settings) -> None:
 
         rules_dir = Path(settings.rules_dir)
         gitleaks_cfg = Path(settings.gitleaks_config)
+        osv_db_dir = Path(settings.osv_db_dir) if settings.osv_db_dir else (rules_dir / "osv")
+
+        async def _run_osv_with_status() -> tuple[str, str | None, list[dict[str, Any]]]:
+            try:
+                res = await asyncio.to_thread(
+                    run_osv_scanner,
+                    repo_dir,
+                    60,
+                    osv_db_dir,
+                    settings.osv_db_max_age_days,
+                )
+                return "ok", None, res
+            except Exception as exc:
+                logger.error("Dependency scan (OSV-Scanner) failed for scan %s: %s", scan_id, exc)
+                return "unavailable", str(exc)[:400], []
 
         semgrep_task = asyncio.to_thread(run_semgrep, repo_dir, rules_dir, settings.scan_timeout_seconds)
         gitleaks_task = asyncio.to_thread(run_gitleaks, repo_dir, gitleaks_cfg, 60)
-        osv_task = asyncio.to_thread(run_osv_scanner, repo_dir, 60)
 
-        sem_res, git_res, osv_res = await asyncio.gather(semgrep_task, gitleaks_task, osv_task)
+        sem_res, git_res, (dependency_scan_status, dependency_scan_error, osv_res) = await asyncio.gather(
+            semgrep_task,
+            gitleaks_task,
+            _run_osv_with_status(),
+        )
+
         merged_findings = merge_and_redact_findings(sem_res + git_res + osv_res)
 
         await set_status("analysing", commit_sha=commit_sha)
@@ -100,6 +119,8 @@ async def process_scan_job(job: dict[str, Any], settings: Settings) -> None:
                 "commit_sha": commit_sha,
                 "rules_version": settings.rules_version,
                 "findings": merged_findings,
+                "dependency_scan_status": dependency_scan_status,
+                "dependency_scan_error": dependency_scan_error,
             },
             timeout=30.0,
         )

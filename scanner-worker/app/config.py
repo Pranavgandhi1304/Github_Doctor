@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     ai_service_url: str = "http://ai-service:8005"
     rules_dir: str = "./rules"
     gitleaks_config: str = "./gitleaks.toml"
+    osv_db_dir: str = ""
+    osv_db_max_age_days: int = 7
     max_repo_size_mb: int = 50
     max_file_count: int = 2000
     scan_timeout_seconds: int = 120

@@ -3,6 +3,7 @@
 Never executes, installs, or builds scanned repository code or pasted fixes.
 """
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,10 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
+import zipfile
+
+OSV_REQUIRED_ECOSYSTEMS = ("PyPI", "npm")
+DEFAULT_OSV_DB_MAX_AGE_DAYS = 7
 
 
 class ScannerExecutionError(RuntimeError):
@@ -182,14 +187,15 @@ def run_semgrep(target_dir: Path, rules_dir: Path, timeout_seconds: int = 90) ->
 
 
 def run_gitleaks(target_dir: Path, config_path: Path, timeout_seconds: int = 60) -> list[dict[str, Any]]:
-    """Run Gitleaks in --no-git mode over the shallow checkout."""
-    if not shutil.which("gitleaks"):
-        return []
+    """Run Gitleaks in --no-git mode over the shallow checkout; fail loudly on errors."""
+    gitleaks_bin = shutil.which("gitleaks")
+    if not gitleaks_bin:
+        raise ScannerExecutionError("Gitleaks CLI is not installed in this environment")
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         report_file = Path(tf.name)
     try:
         cmd = [
-            "gitleaks",
+            gitleaks_bin,
             "detect",
             "--source",
             str(target_dir),
@@ -204,27 +210,40 @@ def run_gitleaks(target_dir: Path, config_path: Path, timeout_seconds: int = 60)
         if config_path.exists():
             cmd.extend(["--config", str(config_path)])
 
-        subprocess.run(
-            cmd,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            env=_safe_env(),
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                env=_safe_env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ScannerExecutionError(f"Gitleaks timed out after {timeout_seconds}s") from exc
+        except OSError as exc:
+            raise ScannerExecutionError(f"Failed to execute Gitleaks: {exc}") from exc
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise ScannerExecutionError(f"Gitleaks exited with code {proc.returncode}: {detail}")
+
         if not report_file.exists():
-            return []
+            raise ScannerExecutionError("Gitleaks did not produce a JSON report file")
         raw_json = report_file.read_text(encoding="utf-8", errors="replace").strip()
         if not raw_json:
-            return []
-        items = json.loads(raw_json)
-    except Exception:
-        return []
+            raise ScannerExecutionError("Gitleaks produced an empty report file")
+        try:
+            items = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ScannerExecutionError(f"Gitleaks returned invalid JSON: {exc}") from exc
+        if not isinstance(items, list):
+            raise ScannerExecutionError("Gitleaks JSON report must be a list")
     finally:
         report_file.unlink(missing_ok=True)
 
     findings: list[dict[str, Any]] = []
-    for item in items if isinstance(items, list) else []:
+    for item in items:
         raw_file = str(item.get("File", ""))
         abs_path = Path(raw_file) if os.path.isabs(raw_file) else (target_dir / raw_file)
         try:
@@ -252,28 +271,140 @@ def run_gitleaks(target_dir: Path, config_path: Path, timeout_seconds: int = 60)
     return findings
 
 
-def run_osv_scanner(target_dir: Path, timeout_seconds: int = 60) -> list[dict[str, Any]]:
-    """Run OSV-Scanner on dependency manifests/lockfiles without installing dependencies."""
-    if not shutil.which("osv-scanner"):
-        return []
-    cmd = ["osv-scanner", "--format", "json", "-r", str(target_dir)]
-    proc = subprocess.run(
-        cmd,
-        shell=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
-        env=_safe_env(),
-    )
-    if not proc.stdout:
-        return []
+def validate_osv_db(
+    osv_db_dir: Path,
+    max_age_days: int = DEFAULT_OSV_DB_MAX_AGE_DAYS,
+    ecosystems: tuple[str, ...] = OSV_REQUIRED_ECOSYSTEMS,
+) -> Path:
+    """Validate that the local offline OSV database exists, is valid, and is not outdated."""
+    if not osv_db_dir.exists() or not osv_db_dir.is_dir():
+        raise ScannerExecutionError(f"OSV offline database directory is missing: {osv_db_dir}")
+
+    now = datetime.now(timezone.utc)
+    checked_zips: list[Path] = []
+    for eco in ecosystems:
+        candidates = [
+            osv_db_dir / "osv-scanner" / eco / "all.zip",
+            osv_db_dir / eco / "all.zip",
+        ]
+        zip_path = next((p for p in candidates if p.is_file()), None)
+        if zip_path is None:
+            raise ScannerExecutionError(
+                f"OSV offline database for {eco} is missing under {osv_db_dir}"
+            )
+        if zip_path.stat().st_size == 0 or not zipfile.is_zipfile(zip_path):
+            raise ScannerExecutionError(
+                f"OSV offline database archive for {eco} is corrupt or empty: {zip_path}"
+            )
+        checked_zips.append(zip_path)
+
+    updated_at: datetime | None = None
+    meta_path = osv_db_dir / "metadata.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            raw_ts = meta.get("updated_at")
+            if raw_ts:
+                parsed = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                updated_at = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except Exception as exc:
+            raise ScannerExecutionError(f"OSV offline database metadata.json is invalid: {exc}") from exc
+
+    if updated_at is None:
+        oldest_mtime = min(p.stat().st_mtime for p in checked_zips)
+        updated_at = datetime.fromtimestamp(oldest_mtime, tz=timezone.utc)
+
+    age_days = (now - updated_at).total_seconds() / 86400.0
+    if max_age_days <= 0:
+        raise ScannerExecutionError(f"Invalid OSV database max age configuration: {max_age_days}")
+    if age_days > max_age_days:
+        raise ScannerExecutionError(
+            f"OSV offline database is outdated ({age_days:.1f} days old; max allowed is {max_age_days} days)"
+        )
+
+    return osv_db_dir
+
+
+def run_osv_scanner(
+    target_dir: Path,
+    timeout_seconds: int = 60,
+    osv_db_dir: Path | None = None,
+    max_age_days: int = DEFAULT_OSV_DB_MAX_AGE_DAYS,
+) -> list[dict[str, Any]]:
+    """Run OSV-Scanner v1.9.1 fully offline against the local database; fail loudly on any error."""
+    osv_bin = shutil.which("osv-scanner")
+    if not osv_bin:
+        raise ScannerExecutionError("OSV-Scanner CLI is not installed in this environment")
+
+    if osv_db_dir is None:
+        env_db = os.environ.get("OSV_DB_DIR") or os.environ.get("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY")
+        if env_db:
+            osv_db_dir = Path(env_db)
+        else:
+            raise ScannerExecutionError(
+                "OSV offline database path is not configured (set osv_db_dir or OSV_DB_DIR)"
+            )
+
+    validated_db = validate_osv_db(osv_db_dir, max_age_days=max_age_days)
+
+    env = _safe_env()
+    env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = str(validated_db)
+    # Explicitly clear proxy variables so OSV-Scanner cannot attempt network calls
+    for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(proxy_var, None)
+
+    cmd = [
+        osv_bin,
+        "--experimental-offline",
+        "--experimental-offline-vulnerabilities",
+        "--format",
+        "json",
+        "-r",
+        str(target_dir),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ScannerExecutionError(f"OSV-Scanner timed out after {timeout_seconds}s") from exc
+    except OSError as exc:
+        raise ScannerExecutionError(f"Failed to execute OSV-Scanner: {exc}") from exc
+
+    # OSV-Scanner v1 exit codes: 0 = no vulns, 1 = vulns found, 128 = no package sources found
+    if proc.returncode == 128:
+        combined = f"{proc.stderr}\n{proc.stdout}".lower()
+        if "no package sources found" in combined or "no packages found" in combined:
+            return []
+        raise ScannerExecutionError(
+            f"OSV-Scanner exited with code 128: {(proc.stderr or proc.stdout).strip()}"
+        )
+
+    if proc.returncode not in (0, 1):
+        detail = (proc.stderr or proc.stdout).strip()
+        raise ScannerExecutionError(f"OSV-Scanner exited with code {proc.returncode}: {detail}")
+
+    if not proc.stdout or not proc.stdout.strip():
+        raise ScannerExecutionError("OSV-Scanner returned empty output")
     try:
         data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return []
+    except json.JSONDecodeError as exc:
+        raise ScannerExecutionError(f"OSV-Scanner returned invalid JSON: {exc}") from exc
+
+    if not isinstance(data, dict) or ("results" not in data):
+        raise ScannerExecutionError("OSV-Scanner returned unexpected JSON structure (missing 'results')")
+
+    results = data.get("results") or []
+    if not isinstance(results, list):
+        raise ScannerExecutionError("OSV-Scanner returned invalid 'results' field (expected list)")
 
     findings: list[dict[str, Any]] = []
-    for res in data.get("results", []):
+    for res in results:
         source_path = str(res.get("source", {}).get("path", "dependencies"))
         try:
             rel_path = str(Path(source_path).relative_to(target_dir)).replace("\\", "/")

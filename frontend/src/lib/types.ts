@@ -92,6 +92,8 @@ export interface ScanRecord {
   commit_sha?: string | null;
   status: ScanStatus;
   error_message?: string | null;
+  dependency_scan_status?: "ok" | "unavailable" | string;
+  dependency_scan_error?: string | null;
   has_security_access: boolean;
   is_cached_hit: boolean;
   rules_version: string;
@@ -105,6 +107,7 @@ export interface ScanReportResponse {
   findings: Finding[];
   security_findings_redacted_count: number;
   security_access_notice?: string | null;
+  dependency_scan_notice?: string | null;
   disclaimer: string;
 }
 

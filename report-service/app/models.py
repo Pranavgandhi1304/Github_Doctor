@@ -25,6 +25,8 @@ class Scan(Base):
     commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dependency_scan_status: Mapped[str] = mapped_column(String(32), default="ok", nullable=False)
+    dependency_scan_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     has_security_access: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_cached_hit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     rules_version: Mapped[str] = mapped_column(String(32), default="v1", nullable=False)

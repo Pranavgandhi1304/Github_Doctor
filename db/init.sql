@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS scans (
     commit_sha VARCHAR(64),
     status VARCHAR(32) NOT NULL DEFAULT 'queued',
     error_message TEXT,
+    dependency_scan_status VARCHAR(32) NOT NULL DEFAULT 'ok',
+    dependency_scan_error TEXT,
     has_security_access BOOLEAN NOT NULL DEFAULT FALSE,
     is_cached_hit BOOLEAN NOT NULL DEFAULT FALSE,
     rules_version VARCHAR(32) NOT NULL DEFAULT 'v1',

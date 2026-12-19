@@ -128,11 +128,12 @@ services:
     command: ["python", "update_rules.py", "--loop"]
     environment:
       RULES_DIR: /app/rules_cache
+      OSV_DB_DIR: /app/rules_cache/osv
       UPDATE_INTERVAL_SECONDS: "86400"
     volumes:
       - rules_cache:/app/rules_cache
     networks:
-      - egress_net
+      - updater_egress_net
     restart: unless-stopped
 
   scanner-worker:
@@ -162,6 +163,8 @@ services:
       REPORT_SERVICE_URL: http://report-service:8006
       AI_SERVICE_URL: http://ai-service:8005
       RULES_DIR: /app/rules_cache
+      OSV_DB_DIR: /app/rules_cache/osv
+      OSV_DB_MAX_AGE_DAYS: ${OSV_DB_MAX_AGE_DAYS:-7}
       MAX_REPO_SIZE_MB: ${MAX_REPO_SIZE_MB:-50}
       MAX_FILE_COUNT: ${MAX_FILE_COUNT:-2000}
       SCAN_TIMEOUT_SECONDS: ${SCAN_TIMEOUT_SECONDS:-120}
@@ -235,6 +238,8 @@ networks:
     driver: bridge
     internal: true
   egress_net:
+    driver: bridge
+  updater_egress_net:
     driver: bridge
 
 volumes:
